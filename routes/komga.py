@@ -23,11 +23,13 @@ def api_get_komga_config():
     """Get current Komga sync configuration (password masked)."""
     from core.database import get_komga_config
 
-    cfg = get_komga_config()
-    if cfg:
-        # Mask password for display
-        cfg["password"] = "***" if cfg.get("password") else ""
-    return jsonify({"success": True, "config": cfg or {}})
+    cfg_list = get_komga_config()
+
+    for cfg in cfg_list:
+        if cfg:
+            # Mask password for display
+            cfg["password"] = "***" if cfg.get("password") else ""
+        return jsonify({"success": True, "config": cfg or {}})
 
 
 @komga_bp.route("/api/komga/config", methods=["POST"])
@@ -62,7 +64,9 @@ def api_test_komga_connection():
     from core.database import get_komga_config, update_komga_connection_valid
     from models.komga import KomgaClient
 
-    cfg = get_komga_config()
+    cfg_list = get_komga_config()
+
+    cfg = cfg_list[0]
     if not cfg or not cfg.get("server_url"):
         return jsonify(
             {
@@ -117,7 +121,8 @@ def api_komga_sync_status():
     from core.database import get_komga_sync_stats, get_komga_config
 
     stats = get_komga_sync_stats()
-    cfg = get_komga_config()
+    cfg_list = get_komga_config()
+    cfg = cfg_list[0]
 
     # Get next scheduled run
     from app import get_next_run_for_job
