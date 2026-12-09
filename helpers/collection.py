@@ -493,12 +493,25 @@ _COLLECTED_SERIES_WORDS = (
     'tpb', 'trade paperback', 'omnibus', 'hardcover', 'epic collection',
     'masterworks', 'compendium',
 )
-_VOLUME_ISSUE_NAME = re.compile(r'^\s*(?:vol(?:ume)?\.?|book)\s*\d+', re.IGNORECASE)
+# The ordinal may be spelled out: Metron names trades "Volume One".
+_VOLUME_ISSUE_NAME = re.compile(
+    r'^\s*(?:vol(?:ume)?\.?|book)\s*(?:\d+|(?:one|two|three|four|five|six|seven'
+    r'|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen'
+    r'|seventeen|eighteen|nineteen|twenty)\b)',
+    re.IGNORECASE)
 # An issue whose whole name is a format: ComicVine names a one-volume trade's
 # only issue "TPB", "HC" or "TPB/HC" (#730).
+_FORMAT_WORD = r'(?:tpb|tp|hc|sc|gn|ogn|hardcover|softcover|trade paperback|omnibus)'
 _FORMAT_ISSUE_NAME = re.compile(
-    r'^\s*(?:tpb|tp|hc|sc|gn|ogn|hardcover|softcover|trade paperback|omnibus)'
-    r'(?:\s*[/&,]\s*(?:tpb|tp|hc|sc|gn|ogn|hardcover|softcover|trade paperback|omnibus))*\s*$',
+    rf'^\s*{_FORMAT_WORD}(?:\s*[/&,]\s*{_FORMAT_WORD})*\s*$',
+    re.IGNORECASE)
+# Metron names an issue for its series and number, with the series type's
+# format between the series name and the year: "The Power Fantasy TPB (2025)
+# #3" (#856). The format must sit directly before the "(year) #n" that ends
+# the name; anywhere else it is a word in an issue title. A single issue's
+# name there is "The Power Fantasy (2024) #3", with no format.
+_SERIES_FORMAT_ISSUE_NAME = re.compile(
+    rf'^.*\S\s+{_FORMAT_WORD}\s*\((?:19|20)\d{{2}}\)\s*#\s*\S+\s*$',
     re.IGNORECASE)
 
 
@@ -655,8 +668,9 @@ def is_collected_series(series_name, issues):
     """True when the series' "issues" are collected volumes (TPB, Omnibus...).
 
     No provider series type is stored, so the evidence is the name (a format
-    word) or the issue list (at least half the issues are named "Vol. N", or
-    are named nothing but a format: "TPB", "TPB/HC").
+    word) or the issue list (at least half the issues are named "Vol. N",
+    are named nothing but a format: "TPB", "TPB/HC", or carry the format before
+    the year the way Metron names them: "Series TPB (2025) #3").
     Such a series' files are commonly named "Series V02 - Title 2026" or
     "Series v07 (2015)", and the "v07" is the number. On a singles series the
     same marker is the series volume ("Batman v2 012"), which is why this is
@@ -677,7 +691,8 @@ def is_collected_series(series_name, issues):
     if not names:
         return False
     volumes = sum(1 for name in names
-                  if _VOLUME_ISSUE_NAME.match(name) or _FORMAT_ISSUE_NAME.match(name))
+                  if _VOLUME_ISSUE_NAME.match(name) or _FORMAT_ISSUE_NAME.match(name)
+                  or _SERIES_FORMAT_ISSUE_NAME.match(name))
     return volumes > 0 and volumes * 2 >= len(names)
 
 
@@ -773,14 +788,19 @@ def names_other_format_after_year(filename, series_name):
 
     The first group is the anchor (``core/filename_parse.py``): the issue
     number sits before it and what follows is title text. So the text after
-    it is a format label only when no number comes before the group.
-    "Nightwing 001 (2016) - Annual Checkup" is Nightwing #1 and is not
-    flagged. Text inside any group is never read, so release tags
+    it is a format label only when no issue number sits on either side of the
+    group. "Nightwing 001 (2016) - Annual Checkup" is Nightwing #1 and is not
+    flagged, and neither is "Batman (2016) #058 - Annual Checkup", which is
+    what a rename pattern with the year first writes: there the number opens
+    the text after the group and the word is still title text. Flagging that
+    shape reported owned issues as missing on every install using such a
+    pattern. Text inside any group is never read, so release tags
     ("(Digital) (TPB-Empire)") cannot trip it.
 
     The caller must not ask this of a collected series: ComicVine's one-book
     "All-New Doop" trade volume is correctly "All-New Doop (2014) Volume 01
-    TPB.cbz".
+    TPB.cbz". Nor of a series with a single issue, where "Series (1988)
+    One-Shot" is that issue.
     """
     stem = os.path.splitext(filename or "")[0]
     prefix, has_group = filename_parse.prefix_before_first_group(stem)
@@ -790,6 +810,8 @@ def names_other_format_after_year(filename, series_name):
     if numbers:
         return False
     tail = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", stem[len(prefix):])
+    if filename_parse.leads_with_issue_number(tail):
+        return False
     return _names_other_format(tail, series_name)
 
 
@@ -1303,10 +1325,21 @@ _OF_BEFORE = re.compile(r'\d\s+of\s+$', re.IGNORECASE)
 
 def _comicinfo_names_this_series(ci, series_name):
     """The scan's loose ComicInfo series test: no <Series>, or one name inside
-    the other. Deliberately a substring test; see series-name-matching.md."""
+    the other. Deliberately a substring test; see series-name-matching.md.
+
+    Asked a second time with punctuation flattened: a file tagged "Batman -
+    The Dark Knight" is in "Batman: The Dark Knight"'s folder, and the raw
+    test refused it, leaving the issue to the filename tier alone.
+    """
     meta_series = (ci.get('series') or '').lower()
     wanted_series = (series_name or '').lower()
-    return not meta_series or wanted_series in meta_series or meta_series in wanted_series
+    if not meta_series or wanted_series in meta_series or meta_series in wanted_series:
+        return True
+    meta_words = series_names.ascii_words(meta_series)
+    wanted_words = series_names.ascii_words(wanted_series)
+    if not meta_words or not wanted_words:
+        return False
+    return wanted_words in meta_words or meta_words in wanted_words
 
 
 def match_issues_to_collection(mapped_path, issues, series_info, use_cache=True):
@@ -1425,6 +1458,9 @@ def match_issues_to_collection(mapped_path, issues, series_info, use_cache=True)
     local_files = []
     file_metadata = {}
     collected = is_collected_series(series_name, issues)
+    # A series with one issue has no "#1 of a miniseries" for a trade to
+    # stand in for, and "Series (1988) One-Shot" is that one issue.
+    ask_format_after_year = not collected and len(issues or []) > 1
 
     try:
         for filename in os.listdir(mapped_path):
@@ -1436,7 +1472,7 @@ def match_issues_to_collection(mapped_path, issues, series_info, use_cache=True)
                 # Volume 01 TPB", #857); on a collected series that name is
                 # the series' own volume, so it is not asked there.
                 if names_other_publication_type(filename, series_name) or (
-                    not collected
+                    ask_format_after_year
                     and names_other_format_after_year(filename, series_name)
                 ):
                     app_logger.debug(
@@ -1490,16 +1526,35 @@ def match_issues_to_collection(mapped_path, issues, series_info, use_cache=True)
     # by the filename before #6 ever asked for it by ComicInfo (#792).
     matched = {}  # index into ``wanted`` -> (file_path, matched_via)
 
+    # The number each file names in the issue position, read once. 4c compares
+    # against it, and 4a uses it to refuse a hit its wildcard gap reached past.
+    named = {
+        file_path: fallback_issue_numbers(metadata['filename'], series_name, collected)
+        for file_path, metadata in file_metadata.items()
+    }
+
     # 4a: Try CUSTOM_RENAME_PATTERN matching first (most reliable for user's files)
     if custom_pattern and series_name:
         for idx, (issue_num, _issue_id) in enumerate(wanted):
             pattern_regex = generate_filename_pattern(custom_pattern, series_name, issue_num)
             if not pattern_regex:
                 continue
+            check_num = issue_match_key(issue_num).lower()
             for file_path, metadata in file_metadata.items():
                 if file_path in claimed:
                     continue
                 hit = pattern_regex.search(metadata['filename'])
+                # The gap between series and number is a wildcard, so with a
+                # pattern that puts a title after the number, "X #22 - The
+                # Straw Man, Part 4 - The Crooked House (2026)" also fits #4:
+                # the gap runs over "#22 - The Straw Man, Part". #4 then
+                # claimed the file and #22 read as missing, tags or not. A
+                # file that names a different issue in the issue position is
+                # that issue. Only positive disagreement counts: a name no
+                # number is read from, or a range, is left to the pattern.
+                numbers, is_range = named[file_path]
+                if hit and numbers and not is_range and check_num not in numbers:
+                    continue
                 # The gap between series and number is a wildcard here, so
                 # "X 012 of 6 (2001)" also fits #6. A number that follows
                 # "of" is a count, never the issue.
@@ -1536,10 +1591,6 @@ def match_issues_to_collection(mapped_path, issues, series_info, use_cache=True)
     # owned read as owned and were never looked for (#792), while "Series V02 -
     # Title" was never volume 2 and was downloaded again (#795).
     if len(matched) < len(wanted):
-        named = {
-            file_path: fallback_issue_numbers(metadata['filename'], series_name, collected)
-            for file_path, metadata in file_metadata.items()
-        }
         for idx, (issue_num, _issue_id) in enumerate(wanted):
             if idx in matched:
                 continue

@@ -153,6 +153,15 @@ class TestPenalisedPackIsNotAFallback:
         ("30 Days of Night #1 – 6 (2017-2018)", "30 Days of Night", "1", 2012, None, 2012),
         # No volume year known: dated well outside the issue's year.
         ("30 Days of Night #1 – 6 (2017-2018)", "30 Days of Night", "1", 2012, None, None),
+        # The previous run, whose span ends in the wanted volume's first year
+        # and so holds the wanted issue's year (#858).
+        ("Marvel Adventures – Spider-Man #1 – 61 (2005-2010)",
+         "Marvel Adventures Spider-Man", "1", 2010, 2, 2010),
+        ("Marvel Adventures – Spider-Man #1 – 61 (2005-2010)",
+         "Marvel Adventures Spider-Man", "1", 2010, None, 2010),
+        # ...whatever issue the pack starts on: a run cannot predate its series.
+        ("Marvel Adventures – Spider-Man #30 – 61 (2007-2010)",
+         "Marvel Adventures Spider-Man", "30", 2010, None, 2010),
     ])
     def test_rejected(self, title, series, issue, year, volume, volume_year):
         score, is_range, _ = _score(title, series, issue, year, volume, volume_year)
@@ -174,6 +183,18 @@ class TestPenalisedPackIsNotAFallback:
         ("Batman #1 – 12 (2016)", "Batman", "12", 2017, None, None),
         # An undated pack carries no contrary evidence.
         ("Batman #1 – 12", "Batman", "5", 2016, None, 2016),
+        # #858: the wanted volume's own pack, and a span opening one year
+        # before the volume year (cover date against store date).
+        ("Marvel Adventures Spider-Man Vol. 2 #1 – 24 (2010-2012)",
+         "Marvel Adventures Spider-Man", "1", 2010, 2, 2010),
+        ("Marvel Adventures Spider-Man #1 – 24 (2009-2012)",
+         "Marvel Adventures Spider-Man", "1", 2010, None, 2010),
+        # A later slice of a long run starts after the volume did.
+        ("Teenage Mutant Ninja Turtles #96 – 103 (2019-2020)",
+         "Teenage Mutant Ninja Turtles", "100", 2019, None, 2011),
+        # No volume year (reading-list path): the span alone decides, as before.
+        ("Marvel Adventures – Spider-Man #1 – 61 (2005-2010)",
+         "Marvel Adventures Spider-Man", "1", 2010, None, None),
     ])
     def test_the_right_pack_is_still_a_fallback(self, title, series, issue, year, volume, volume_year):
         assert _decide(title, series, issue, year, volume, volume_year) == "FALLBACK"
@@ -382,3 +403,40 @@ class TestCollectedSeries:
 
         res = usenet.search_usenet_for_issue("Saga", "2", issue_year=2013)
         assert res["chosen"][0].nzb_url == "https://x/single.nzb"
+
+
+class TestNumberAfterTheIssueIsNotTheIssue:
+    """A count in a release tag is not the issue number.
+
+    "Filthy Lambs 001 (2026) (2 covers)" was downloaded as Filthy Lambs #2: no
+    "#2" in the title, so the scorer took the first standalone 2 it found.
+    The title already names its issue, in the issue position.
+    """
+
+    @pytest.mark.parametrize("title", [
+        "Filthy Lambs 001 (2026) (2 covers) (digital) (Son of Ultron-Empire)",
+        "Filthy Lambs 001 (2026) (2 covers)",
+        "Filthy Lambs #1 (2026) (2 covers)",
+        "Filthy Lambs 001 (2026) 2 covers",
+    ])
+    def test_cover_count_is_not_the_wanted_issue(self, title):
+        score, _, _, matched = score_getcomics_result(
+            title, "Filthy Lambs", "2", 2026, return_issue_matched=True)
+        assert not matched
+        assert score < ACCEPT_THRESHOLD
+        assert _decide(title, "Filthy Lambs", "2", 2026) == "REJECT"
+
+    @pytest.mark.parametrize("title,issue", [
+        ("Filthy Lambs 001 (2026) (2 covers) (digital) (Son of Ultron-Empire)", "1"),
+        ("Filthy Lambs #1 (2026) (2 covers)", "1"),
+        ("Filthy Lambs 002 (2026) (2 covers)", "2"),
+        ("Filthy Lambs 002 (2026)", "2"),
+    ])
+    def test_the_named_issue_is_still_accepted(self, title, issue):
+        score, _, _, matched = score_getcomics_result(
+            title, "Filthy Lambs", issue, 2026, return_issue_matched=True)
+        assert matched
+        assert _decide(title, "Filthy Lambs", issue, 2026) == "ACCEPT"
+
+    def test_range_is_unaffected(self):
+        assert _decide("Filthy Lambs #1 - 6 (2026)", "Filthy Lambs", "2", 2026) == "FALLBACK"
