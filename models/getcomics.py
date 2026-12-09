@@ -132,6 +132,9 @@ class ComicScore:
     remaining_is_different_series: bool = False
     year_in_series_name: bool = False  # year-labeled edition (e.g., "2025 Annual")
     issue_matched: bool = False  # target issue number positively confirmed in title
+    # The title carries a year that fits the wanted issue or its volume. An
+    # undated title is False: it says nothing about which volume it is (#876).
+    year_matched: bool = False
     # No issue number in the title, but it qualifies as a one-shot posted under
     # its name alone (see _is_unnumbered_oneshot). The only way a title without
     # issue evidence can reach ACCEPT.
@@ -158,6 +161,16 @@ class SearchCriteria:
 # SCORING HELPERS — Pure functions for structured scoring
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _as_year(value) -> int | None:
+    """A year as an int, or None when there is none to read."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def search_criteria(
     series_name: str,
     issue_number: str,
@@ -168,13 +181,19 @@ def search_criteria(
     accept_variants: list | None = None,
     collected_series: bool | None = None,
 ) -> SearchCriteria:
-    """Build a SearchCriteria from individual parameters."""
+    """Build a SearchCriteria from individual parameters.
+
+    Years are compared as numbers throughout the scorer, so one handed over as
+    text ("2026", from a query string or a database TEXT column) is converted
+    here: left as a string it never equalled a year read from a title, and the
+    issue-year match silently fell back to the weaker volume-year one (#876).
+    """
     return SearchCriteria(
         series_name=series_name,
         issue_number=str(issue_number),
-        year=year,
+        year=_as_year(year),
         series_volume=series_volume,
-        volume_year=volume_year,
+        volume_year=_as_year(volume_year),
         publisher_name=publisher_name,
         accept_variants=list(accept_variants) if accept_variants else [],
         collected_series=collected_series,
@@ -500,7 +519,19 @@ def _strip_loose_prefix(title: str, series: str) -> str | None:
 
     The cut is made in the original ``title``, so its punctuation survives.
     Returns None when ``title`` does not start with the series as whole words.
+
+    An ``&`` in the series is also tried as the word "and": the key turns the
+    character into a space but keeps the word, so "Deadpool & Wolverine:
+    WWIII" never matched "Deadpool and Wolverine – WWIII". Only the series is
+    respelled, so a title's "and" is never dropped against a series without one.
     """
+    rest = _strip_loose_prefix_exact(title, series)
+    if rest is None and '&' in series:
+        rest = _strip_loose_prefix_exact(title, re.sub(r'\s*&\s*', ' and ', series))
+    return rest
+
+
+def _strip_loose_prefix_exact(title: str, series: str) -> str | None:
     title_key, title_idx = _loose_series_key(title)
     series_key = _loose_series_key(series)[0].strip()
     if not series_key or not title_key.startswith(series_key):
@@ -2110,7 +2141,8 @@ def score_getcomics_result(
 
     Scoring (max 95 + bonuses):
         +30  Series name match (starts-with, handles "The" prefix swaps)
-        +15  Title tightness (zero extra words beyond series/issue/year)
+        +15  Title tightness (zero extra words beyond series/issue/year; bracketed
+             release tags after the year group are not words)
         +30  Issue number match via #N or "Issue N" pattern
         +20  Issue number match via standalone bare number (lower confidence)
         +20  Issue year match (title year == issue pub year — strongest signal)
@@ -2122,6 +2154,7 @@ def score_getcomics_result(
         -30  Sub-series detected (dash after series name OR variant keyword)
         -30  Different series (remaining text indicates different series)
         -30  The prefix swap used but remaining does not match (e.g., The Flash Gordon vs Flash Gordon)
+        -10  Title has no year at all while the issue's or the volume's year is known
         -10  Title has a year, volume_year set but no issue_year, and year doesn't match volume_year
         -30  Title year matches NEITHER volume_year nor issue_year when both are known
              (drops wrong-volume-reprint collisions below ACCEPT threshold)
@@ -2150,6 +2183,38 @@ def score_getcomics_result(
         FALLBACK requires series_match=True — arc sub-series range packs ARE allowed
         (arcs are often bundled in packs).
     """
+    best = score_result(
+        result_title, series_name, issue_number, year,
+        accept_variants=accept_variants,
+        series_volume=series_volume,
+        volume_year=volume_year,
+        publisher_name=publisher_name,
+        series_aliases=series_aliases,
+        collected_series=collected_series,
+    )
+    result = (best.score, best.range_contains_target, best.series_match, best.issue_matched)
+    return result if return_issue_matched else result[:3]
+
+
+def score_result(
+    result_title: str,
+    series_name: str,
+    issue_number: str,
+    year: int,
+    accept_variants: list = None,
+    series_volume: int = None,
+    volume_year: int = None,
+    publisher_name: str = None,
+    series_aliases: list = None,
+    collected_series: bool | None = None,
+) -> ComicScore:
+    """Score a result like :func:`score_getcomics_result`, returning the whole
+    :class:`ComicScore` instead of a tuple.
+
+    For a caller that needs more than the score to choose between results:
+    Usenet and DC++ read ``year_matched`` to prefer a dated release over an
+    undated one (:func:`better_accept`).
+    """
     # Try the canonical series name plus any configured GetComics search
     # aliases, keeping the best-scoring match. A series listed as "2000 AD"
     # won't startswith-match a "2000AD" result title, but scoring against its
@@ -2174,13 +2239,9 @@ def score_getcomics_result(
             collected_series=collected_series,
         )
         comic_score = score_comic(result_title, search)
-        candidate = (comic_score.score, comic_score.range_contains_target,
-                     comic_score.series_match, comic_score.issue_matched)
-        if best is None or candidate[0] > best[0]:
-            best = candidate
-    if return_issue_matched:
-        return best
-    return best[:3]
+        if best is None or comic_score.score > best.score:
+            best = comic_score
+    return best
 
 
 _COLLECTED_NUMBER = re.compile(
@@ -2281,7 +2342,8 @@ def _score_collected_title(result_title: str, search: SearchCriteria) -> ComicSc
         score = min(score, ACCEPT_THRESHOLD - 1)
     if _is_undated_back_issue(remaining, search):
         score = min(score, ACCEPT_THRESHOLD - 1)
-    return ComicScore(score=score, series_match=True, issue_matched=issue_matched)
+    return ComicScore(score=score, series_match=True, issue_matched=issue_matched,
+                      year_matched=year_matched)
 
 
 def _score_issue_title(result_title: str, search: SearchCriteria) -> ComicScore:
@@ -2423,12 +2485,20 @@ def _score_issue_title(result_title: str, search: SearchCriteria) -> ComicScore:
     )
 
     # Phase 2: Year matching (+20/-20, +10/-10 with volume_year)
+    score_before_year = score
     score, year_in_series_name, year_mismatch = _score_year(
         score, result_title, remaining, search, series_lower, issue_num
     )
+    year_matched = score > score_before_year
     # A pack dated outside the wanted run is another volume's run: "30 Days of
     # Night #1 – 6 (2017-2018)" for the series that started in 2012 (#730).
     if range_contains_target and year_mismatch:
+        return ComicScore(score=-100, range_contains_target=True)
+    # ...and so is a pack that began before the wanted volume did. When one run
+    # ends in the year the next begins, the old run's span holds the wanted
+    # issue's year and reads as a match above: "Marvel Adventures – Spider-Man
+    # #1 – 61 (2005-2010)" tied with the real 2010 pack (#858).
+    if range_contains_target and _span_starts_before_volume(result_title, search.volume_year):
         return ComicScore(score=-100, range_contains_target=True)
 
     # Phase 3: Title tightness (+15/-10)
@@ -2474,6 +2544,7 @@ def _score_issue_title(result_title: str, search: SearchCriteria) -> ComicScore:
         remaining_is_different_series=remaining_is_different_series,
         year_in_series_name=year_in_series_name,
         issue_matched=issue_matched,
+        year_matched=year_matched,
     )
 
 
@@ -2508,6 +2579,19 @@ def _year_in_title_span(title: str, year: int | None) -> bool:
     if not year:
         return False
     return any(int(a) <= year <= int(b) for a, b in _YEAR_SPAN.findall(title))
+
+
+def _span_starts_before_volume(title: str, volume_year: int | None) -> bool:
+    """True when a "(2005-2010)" span in the title opens before the volume began.
+
+    A run cannot start before its own series, whatever issue it starts on, so
+    this does not ask for "#1". One year is tolerated, as everywhere else
+    (cover date against store date). No span or no volume year says nothing:
+    the reading-list path has no volume year and is untouched.
+    """
+    if not volume_year:
+        return False
+    return any(int(a) < volume_year - 1 for a, _ in _YEAR_SPAN.findall(title))
 
 
 _ONESHOT_NOISE = frozenset({
@@ -2545,6 +2629,34 @@ def _is_unnumbered_oneshot(
     return all(
         w in expected or w in _ONESHOT_NOISE or len(w) < 2
         for w in re.findall(r'[a-z0-9]+', title_lower))
+
+
+def _named_issue(title_lower: str, remaining: str, is_dot_issue: bool) -> str | None:
+    """The issue a title names in the issue position, or None when it names none.
+
+    An explicit "#N" / "issue N" anywhere, else a bare number that opens the
+    text after the series name: Usenet and DC++ titles rarely use '#', and a
+    bare wrong issue in that slot must still be caught.
+    """
+    # Capture an alphanumeric suffix too (".MU"/".NOW") so a correct suffix
+    # issue isn't falsely flagged as a mismatch against a numeric-only regex.
+    explicit = re.search(r'(?:#|issue\s)0*(\d+(?:\.\w+)?)\b', title_lower, re.IGNORECASE)
+    if explicit:
+        return explicit.group(1).lstrip('0') or '0'
+    if is_dot_issue or not remaining:
+        return None
+    rem = remaining.lstrip()
+    if rem[:1] in ('-', '–', '—', ':', '(', '['):
+        return None
+    bare = re.match(r'^0*(\d+(?:\.\w+)?)\b', rem)
+    if not bare:
+        return None
+    token = bare.group(1)
+    int_part = token.split('.')[0]
+    # A 4-digit calendar year (e.g. "2025 Annual") is not an issue.
+    if len(int_part) == 4 and 1900 <= int(int_part) <= 2099:
+        return None
+    return token.lstrip('0') or '0'
 
 
 def _score_issue(
@@ -2586,7 +2698,13 @@ def _score_issue(
                     score += 30
                     issue_matched = True
                     break
-            if not issue_matched:
+            # A title that names another issue in the issue position is that
+            # issue. The standalone search below reads the whole title, so for
+            # wanted #2 it took the count out of "Filthy Lambs 001 (2026)
+            # (2 covers)" and the mismatch check after it never ran.
+            named = _named_issue(title_lower, remaining, is_dot_issue)
+            if not issue_matched and (
+                    named is None or named == issue_num or range_contains_target):
                 standalone = re.search(rf'\b0*{re.escape(issue_num)}\b', title_lower)
                 if standalone:
                     prefix = result_title[max(0, standalone.start() - 10):standalone.start()].lower()
@@ -2601,25 +2719,7 @@ def _score_issue(
 
     # Confirmed issue mismatch
     if not issue_matched and series_match and not range_contains_target:
-        found_num = None
-        # Capture an alphanumeric suffix too (".MU"/".NOW") so a correct suffix
-        # issue isn't falsely flagged as a mismatch against a numeric-only regex.
-        explicit = re.search(rf'(?:#|issue\s)0*(\d+(?:\.\w+)?)\b', title_lower, re.IGNORECASE)
-        if explicit:
-            found_num = explicit.group(1).lstrip('0') or '0'
-        elif not is_dot_issue and remaining:
-            # Usenet titles rarely use '#'; a bare wrong issue in the issue slot
-            # (leading numeric token after the series name) must still be caught.
-            rem = remaining.lstrip()
-            if rem[:1] not in ('-', '–', '—', ':', '(', '['):
-                bare = re.match(r'^0*(\d+(?:\.\w+)?)\b', rem)
-                if bare:
-                    token = bare.group(1)
-                    int_part = token.split('.')[0]
-                    # A 4-digit calendar year (e.g. "2025 Annual") is not an issue.
-                    is_year = len(int_part) == 4 and 1900 <= int(int_part) <= 2099
-                    if not is_year:
-                        found_num = token.lstrip('0') or '0'
+        found_num = _named_issue(title_lower, remaining, is_dot_issue)
         if found_num is not None and found_num != issue_num:
             score -= 40
 
@@ -2675,6 +2775,12 @@ def _score_year(
             else:
                 score -= 10
                 year_mismatch = True
+        else:
+            # No year at all. With a volume year known this used to cost
+            # nothing, while the branch below charged 10 for it -- so the
+            # undated "ComicTitle 05" (any volume's #5) outscored the dated
+            # scene release of the wanted one (#876).
+            score -= 10
     else:
         if remaining and search.year is None:
             yr_match = re.match(r'^(\d{4})\s+', remaining.strip())
@@ -2704,6 +2810,24 @@ def _score_year(
     return score, year_in_series_name, year_mismatch
 
 
+_BRACKET_GROUP = re.compile(r'\([^()]*\)|\[[^\[\]]*\]')
+
+
+def _strip_release_tags(title: str) -> str:
+    """Drop the bracketed groups that follow the title's year group.
+
+    A scene release is named "Series 005 (2026) (Digital) (Shan-Empire)" or
+    "Series 005 [2026] [Digital] [F] [Shan-Empire]": everything bracketed after
+    the year is the format and the release group, not part of the title. Only
+    those groups go. Text outside brackets, and any group before the year,
+    still counts, and an undated title is returned as it is.
+    """
+    for group in _BRACKET_GROUP.finditer(title):
+        if _TITLE_YEAR.search(group.group()):
+            return title[:group.end()] + _BRACKET_GROUP.sub(' ', title[group.end():])
+    return title
+
+
 def _score_title_tightness(
     title_lower: str,
     series_lower: str,
@@ -2715,7 +2839,13 @@ def _score_title_tightness(
     Phase 3 — Title tightness bonus/penalty.
 
     Returns the score delta: +15 for a tight match, -10 for loose.
+
+    Release tags after the year are not words of the title
+    (:func:`_strip_release_tags`), and the volume's start year is as expected
+    as the issue's: both used to make the correctly dated release "loose" and
+    a bare undated title "tight", a 25-point swing the wrong way (#876).
     """
+    title_lower = _strip_release_tags(title_lower)
     noise = {'the', 'a', 'an', 'of', 'and', 'in', 'by', 'for', 'to', 'from', 'with', 'on', 'at', 'or', 'is'}
     expected = set(re.findall(r'[a-z0-9]+', series_lower))
     expected.add(issue_num)
@@ -2723,6 +2853,8 @@ def _score_title_tightness(
         expected.add(issue_num.split('.')[0])
     if search.year:
         expected.add(str(search.year))
+    if search.volume_year:
+        expected.add(str(search.volume_year))
     expected.update(['vol', 'volume', 'issue', 'comic', 'comics'])
     title_words = [w for w in re.findall(r'[a-z0-9]+', title_lower)
                    if w not in noise and len(w) > 1]
@@ -2920,6 +3052,22 @@ def accept_result(
             and not single_issue_found):
         return "FALLBACK"
     return "REJECT"
+
+
+def better_accept(current, candidate, score, year_matched):
+    """The ACCEPT to keep: ``current`` or the one just scored.
+
+    Both are ``(candidate, score, year_matched)``. A result whose title carries
+    a fitting year beats one that carries none, whatever the scores: an undated
+    "ComicTitle 05" is #5 of any volume, and on a relaunched title the result
+    set holds the dated release of the wanted one right beside it (#876).
+    Between two of a kind the higher score wins and a tie keeps the earlier.
+
+    Used by Usenet and DC++, whose result sets mix every volume of a series.
+    """
+    if current is None or (bool(year_matched), score) > (bool(current[2]), current[1]):
+        return (candidate, score, bool(year_matched))
+    return current
 
 
 def better_fallback(current, candidate, score):

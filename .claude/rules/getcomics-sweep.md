@@ -302,6 +302,13 @@ cap: there is no shared call site. Tests:
   would reject every long run for a mid-run issue on the reading-list path,
   which has no volume year. With no volume year a pack dated one year off is
   penalised but kept (cover date against store date).
+- **A pack whose span opens before the wanted volume began is -100** (#858,
+  `_span_starts_before_volume`). The span rule above made "Marvel Adventures –
+  Spider-Man #1 – 61 (2005-2010)" a year match for the 2010 series' #1, tying
+  with the real pack, because one run ended the year the next began. It asks
+  nothing about "#1": a run cannot predate its own series. One year of
+  tolerance, range titles only, and only with a volume year, so the
+  reading-list path is untouched.
 - **The best FALLBACK wins** (`better_fallback`, used by the sweep, the
   simulation, Usenet and DC++). All four kept the first one, so a pack that
   barely qualified beat a clean one later in the list.
@@ -319,9 +326,43 @@ cap: there is no shared call site. Tests:
 - **A `:` subtitle is an arc, like a dash** (`_classify_remaining`). "Empyre –
   Captain America #1 – 3" was already -100 and "Empyre: Avengers #1 – 3" was a
   fallback. A series whose own name holds the colon matches whole first.
+- **A title that names an issue is that issue** (`_named_issue`: an explicit
+  `#N`, else a bare number opening the text after the series name). The
+  standalone-number tier of `_score_issue` searches the whole title, so
+  "Filthy Lambs 001 (2026) (2 covers)" was downloaded as #2, and the mismatch
+  penalty never ran because the issue already counted as matched. The
+  standalone tier is now skipped when the named issue is another number; a
+  range is exempt. Tests: `TestNumberAfterTheIssueIsNotTheIssue`.
 - **Fan-made, unofficial and bootleg editions are -100** (`_UNOFFICIAL_MARKER`),
   read from the text after the series name.
 - Not covered: a limit on pack size.
+
+### An Undated Title Never Beats the Dated Release (#876)
+
+Wanted ComicTitle (2026) #5, a Usenet result set held `ComicTitle 05` and
+`ComicTitle 005 [2026] [Digital] [F] [Shan-Empire]`. The undated one scored 65,
+the real release 60, and another volume's #5 was filed and tagged as the 2026
+issue. The back-catalogue cap above does not help: the wanted issue is current.
+Tests: `tests/mocked/test_getcomics_undated_release.py`.
+
+- **No year costs 10 in both branches of `_score_year`.** It cost 10 with only
+  an issue year and nothing once a volume year was known, which is every
+  mapped series. It stays a penalty, not a cap: GetComics lists new releases
+  undated and those must still download.
+- **Bracketed groups after the year group are release tags, not title words**
+  (`_strip_release_tags`, tightness only). Only groups *after* a group holding
+  a year: text outside brackets and a group before the year still count, so a
+  wrong year is still an extra word and is not rescued by its tags. The
+  volume's start year is an expected word like the issue's.
+- **`search_criteria` converts years to int** (`_as_year`). A year passed as
+  `"2026"` never equalled one read from a title and lost the +20.
+- **Usenet and DC++ pick their ACCEPT with `better_accept`**: a result with
+  `year_matched` beats one without, whatever the scores. That is the
+  guarantee; the two scoring fixes only make the scores agree with it most of
+  the time. `year_matched` is on `ComicScore` and reached through
+  `score_result()`, which `score_getcomics_result` wraps. The GetComics sweep
+  and the simulation do not use it: they have the year-refined second search
+  for an ambiguous result set.
 
 ### A Collected Series Needs a Collected Title (#730)
 
@@ -350,6 +391,15 @@ so the series could only ever download the wrong thing.
   ("TPB", "TPB/HC"), which is how ComicVine names a one-volume trade's only
   issue. The filer shares the function, so such a series now reads a `v01`
   filename marker as the number too. That only adds matches.
+- **And an issue Metron named for its series** (#856): Metron's issue name is
+  the series, the series type's format, the year and the number ("The Power
+  Fantasy TPB (2025) #3"), and the stored series name carries no format. The
+  series scored as singles, so the 2024 single #3 was downloaded as trade
+  volume 3 and downloaded again when deleted. The format must sit directly
+  before the "(year) #n" that ends the name (`_SERIES_FORMAT_ISSUE_NAME`); a
+  single there is "Series (2024) #3". No series type is stored, which is why
+  this reads the name. A single already filed as a volume still reads as
+  owned: nothing in its name says otherwise, so the user deletes it.
 - DC++'s `_normalize_hub_title` drops the `vN` token before scoring, so a
   collected series finds nothing there rather than the single. Not fixed.
 
@@ -375,6 +425,15 @@ for regular Batman #2.
 ### "The" Prefix Handling
 
 The swap logic allows matching "The Flash" with "Flash" for series flexibility. However, if a search uses "The " prefix and the result doesn't (or vice versa), it's treated as a different series to prevent false matches.
+
+### `&` Is the Word "and" in the Loose Match
+
+`_strip_loose_prefix` retries a series holding `&` with it spelled "and". Each
+strict form in `_score_series_match` normalizes one kind of punctuation, and
+the loose key turned `&` into a space but kept the word, so "Deadpool &
+Wolverine: WWIII" scored 0 against "Deadpool and Wolverine – WWIII #2 (2024)".
+Only the series is respelled: a title's "and" is never dropped against a
+series that has no `&`.
 
 ### Crossover Detection
 

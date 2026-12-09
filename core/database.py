@@ -1388,6 +1388,82 @@ def _init_db_locked():
             except sqlite3.OperationalError:
                 pass
 
+        # Fifth cause: the #857 check also skipped real issues named with the
+        # year first ("Batman (2016) #058 - Annual Checkup"), one-shots and
+        # trades whose issues are named "Volume One", so they were cached as
+        # missing. collection_status heals on the next series view, but
+        # wanted_issues is only rebuilt when it is empty.
+        c.execute(
+            "SELECT value FROM user_preferences "
+            "WHERE key = 'collection_status_format_word_fix_purge'"
+        )
+        if not c.fetchone():
+            try:
+                c.execute("DELETE FROM collection_status")
+                purged = c.rowcount
+                c.execute("DELETE FROM wanted_issues")
+                c.execute(
+                    "INSERT OR REPLACE INTO user_preferences (key, value, category, updated_at) "
+                    "VALUES ('collection_status_format_word_fix_purge', 'true', 'migration', CURRENT_TIMESTAMP)"
+                )
+                if purged:
+                    app_logger.info(
+                        f"Purged {purged} cached collection-status rows "
+                        "(format-word fix); series will re-match on next view"
+                    )
+            except sqlite3.OperationalError:
+                pass
+
+        # Sixth cause: with a rename pattern that puts a title after the
+        # number, the pattern tier gave "X #22 - ..., Part 4 - ... (2026)" to
+        # #4, so #22 was cached as missing and #4 as owned by the wrong file.
+        # wanted_issues is only rebuilt when it is empty.
+        c.execute(
+            "SELECT value FROM user_preferences "
+            "WHERE key = 'collection_status_title_part_number_purge'"
+        )
+        if not c.fetchone():
+            try:
+                c.execute("DELETE FROM collection_status")
+                purged = c.rowcount
+                c.execute("DELETE FROM wanted_issues")
+                c.execute(
+                    "INSERT OR REPLACE INTO user_preferences (key, value, category, updated_at) "
+                    "VALUES ('collection_status_title_part_number_purge', 'true', 'migration', CURRENT_TIMESTAMP)"
+                )
+                if purged:
+                    app_logger.info(
+                        f"Purged {purged} cached collection-status rows "
+                        "(title part-number fix); series will re-match on next view"
+                    )
+            except sqlite3.OperationalError:
+                pass
+
+        # Seventh cause (#880): on a collected series the number before the
+        # year was passed over for a "Volume N" in the title, so "X 001 (2005)
+        # - Volume 2" was cached as missing and the owned trade became wanted.
+        # wanted_issues is only rebuilt when it is empty.
+        c.execute(
+            "SELECT value FROM user_preferences "
+            "WHERE key = 'collection_status_collected_issue_position_purge'"
+        )
+        if not c.fetchone():
+            try:
+                c.execute("DELETE FROM collection_status")
+                purged = c.rowcount
+                c.execute("DELETE FROM wanted_issues")
+                c.execute(
+                    "INSERT OR REPLACE INTO user_preferences (key, value, category, updated_at) "
+                    "VALUES ('collection_status_collected_issue_position_purge', 'true', 'migration', CURRENT_TIMESTAMP)"
+                )
+                if purged:
+                    app_logger.info(
+                        f"Purged {purged} cached collection-status rows "
+                        "(collected-series issue position fix); series will re-match on next view"
+                    )
+            except sqlite3.OperationalError:
+                pass
+
         # Create issue_manual_status table (for manually marking issues as owned/skipped)
         c.execute("""
             CREATE TABLE IF NOT EXISTS issue_manual_status (
@@ -16995,6 +17071,33 @@ def get_reading_lists_with_source():
         return []
 
 
+def get_reading_list_sources(user_id=None):
+    """``[{id, name, source, source_hash, source_version}]`` for every list of
+    the current (or given) user that has a source, oldest first.
+
+    For the import de-duplication in ``core.reading_list_sync``. Returns None
+    (not ``[]``) when the read fails, so a caller cannot mistake an error for
+    "no list has this source" and import a duplicate.
+    """
+    try:
+        uid = _resolve_user_id(user_id)
+        with db_conn() as conn:
+            if not conn:
+                return None
+            # On the cursor, not the connection: a connection can be shared.
+            cur = conn.cursor()
+            cur.row_factory = sqlite3.Row
+            rows = cur.execute(
+                "SELECT id, name, source, source_hash, source_version FROM reading_lists "
+                "WHERE user_id = ? AND source IS NOT NULL AND source != '' ORDER BY id",
+                (uid,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        app_logger.error(f"Error reading reading-list sources: {e}")
+        return None
+
+
 def sync_reading_list_entries(list_id, new_entries, preserve_manual=True):
     """
     Sync reading list entries by diffing existing entries against new ones.
@@ -17060,7 +17163,8 @@ def sync_reading_list_entries(list_id, new_entries, preserve_manual=True):
             c.execute("DELETE FROM reading_list_entries WHERE id = ?", (entry["id"],))
             removed_count += 1
 
-        # Add new entries
+        # Add new entries, remembering each row id for the reorder below
+        added_ids = {}
         for key in to_add:
             entry = new_by_key[key]
             c.execute(
@@ -17081,6 +17185,7 @@ def sync_reading_list_entries(list_id, new_entries, preserve_manual=True):
                     entry.get("matched_file_path"),
                 ),
             )
+            added_ids[key] = c.lastrowid
             added_count += 1
 
         # A kept entry may predate the id columns: fill what the source now
@@ -17109,21 +17214,13 @@ def sync_reading_list_entries(list_id, new_entries, preserve_manual=True):
                     "UPDATE reading_list_entries SET sort_order = ? WHERE id = ?",
                     (sort_idx, existing_by_key[key]["id"]),
                 )
-            elif key in to_add:
-                # Update newly added entries sort order
+            elif key in added_ids:
+                # By the id the insert returned: UPDATE ... ORDER BY ... LIMIT
+                # only parses on SQLite built with SQLITE_ENABLE_UPDATE_DELETE_LIMIT,
+                # and elsewhere it failed every sync that added an entry.
                 c.execute(
-                    """UPDATE reading_list_entries SET sort_order = ?
-                    WHERE reading_list_id = ? AND series = ? AND issue_number = ?
-                    AND COALESCE(volume, '') = ? AND COALESCE(year, '') = ?
-                    ORDER BY id DESC LIMIT 1""",
-                    (
-                        sort_idx,
-                        list_id,
-                        new_by_key[key].get("series"),
-                        new_by_key[key].get("issue_number"),
-                        str(new_by_key[key].get("volume") or ""),
-                        str(new_by_key[key].get("year") or ""),
-                    ),
+                    "UPDATE reading_list_entries SET sort_order = ? WHERE id = ?",
+                    (sort_idx, added_ids[key]),
                 )
 
         # Handle entries with manual_override that were kept despite being removed from new CBL

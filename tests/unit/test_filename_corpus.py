@@ -229,6 +229,20 @@ NAMED = [
     ("Batman and Robin v07 - Robin Rises (2015)", "Batman and Robin", True, ["07"], False),
     ("Batman and Robin Book 2 (2015)", "Batman and Robin", True, ["2"], False),
     ("Avengers Omnibus 002 (2023)", "Avengers Omnibus", True, ["002"], False),
+    # #880: on a collected series too, a marker after the first group is
+    # title text when a number sits before the group...
+    ("Gambit - Hath No Fury 001 (2005) - Volume 2", "Gambit - Hath No Fury", True, ["001"], False),
+    ("JLA - Tower of Babel 001 (2001) - Vol. 7", "JLA - Tower of Babel", True, ["001"], False),
+    ("Amazing Spider-Man - Learning To Crawl 001.1 (2014) - Volume 1.1",
+     "Amazing Spider-Man - Learning To Crawl", True, ["001.1"], False),
+    ("Avengers by Jason Aaron 004 (2021) - Volume 1", "Avengers by Jason Aaron", True, ["004"], False),
+    ("X 011 (2001) - Book 3", "X", True, ["011"], False),
+    # ...and a marker with a number straight after it is the series volume.
+    ("The Unbeatable Squirrel Girl V2 001 (2015)", "The Unbeatable Squirrel Girl", True, ["001"], False),
+    # A year straight after the marker is not an issue number, and with no
+    # number before the group the marker after it is still the volume.
+    ("Saga v07 2015 (Digital)", "Saga", True, ["07"], False),
+    ("All-New Doop (2014) Volume 01 TPB", "All-New Doop", True, ["01"], False),
     ("Batman v2 012", "Batman", False, ["012"], False),
     ("Batman Vol. 3 050 (2018)", "Batman", False, ["050"], False),
     ("Batman v2 (2011)", "Batman", False, [], False),
@@ -286,6 +300,9 @@ class TestFallbackIssueNumbers:
         ("Batman", ["Vol. 1", "Knightfall"], True),
         ("Batman", ["Knightfall", "Knightquest", "Vol. 3"], False),
         ("Batman", [], False),
+        # The ordinal spelled out.
+        ("Saga", ["Volume One", "Volume Two", "Book Three"], True),
+        ("Batman", ["Volume of Shadows", "Book Onerous"], False),
         # An issue title adjective is not a format.
         ("Absolute Batman", ["The Zoo", "Abomination"], False),
         # A one-volume trade: its only issue is named for its format (#730).
@@ -295,6 +312,23 @@ class TestFallbackIssueNumbers:
         # A format word that is only part of an issue title is not one.
         ("Batman", ["HC Andersen's Tale", "Knightfall"], False),
         ("Batman", ["TPB", "Knightfall", "Knightquest"], False),
+        # Metron names an issue for its series, with the series type's format
+        # between the name and the year (#856).
+        ("The Power Fantasy", ["The Power Fantasy TPB (2025) #1",
+                               "The Power Fantasy TPB (2025) #2",
+                               "The Power Fantasy TPB (2025) #3"], True),
+        ("Saga", ["Saga HC (2014) #1"], True),
+        ("Blankets", ["Blankets GN (2003) #1"], True),
+        ("Batman", ["Batman Omnibus (2019) #1", "Batman Omnibus (2019) #2"], True),
+        # Metron's name for a single issue carries no format.
+        ("The Power Fantasy", ["The Power Fantasy (2024) #1",
+                               "The Power Fantasy (2024) #2"], False),
+        # The format must sit directly before the "(year) #n" that ends the
+        # name. Anywhere else it is a word in a title.
+        ("Batman", ["The TPB Heist (2019) #1", "Knightfall"], False),
+        ("Batman", ["Batman TPB Tales", "Batman HC (2019)"], False),
+        ("Batman", ["Batman (2016) #5 TPB Preview", "HC (2019) #1 and more"], False),
+        ("Batman", ["Batman Annual (2016) #1", "Batman Annual (2016) #2"], False),
     ])
     def test_is_collected_series(self, series, names, expected):
         from helpers.collection import is_collected_series
