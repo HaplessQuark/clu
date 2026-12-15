@@ -291,6 +291,21 @@ def _init_db_locked():
             "CREATE INDEX IF NOT EXISTS idx_file_health_checked "
             "ON file_health(checked_at)"
         )
+        # Content evidence for duplicate verification (#837), collected by the
+        # scan while the archive is open: the page images' (CRC-32, size) pairs
+        # from the zip directory, and the cover's perceptual hash. NULL
+        # evidence_version = never collected ("not verified").
+        c.execute("PRAGMA table_info(file_health)")
+        health_columns = [col[1] for col in c.fetchall()]
+        for name, decl in (
+            ("page_count", "INTEGER"),
+            ("page_sig", "TEXT"),
+            ("page_crcs", "BLOB"),
+            ("cover_hashes", "TEXT"),
+            ("evidence_version", "INTEGER"),
+        ):
+            if name not in health_columns:
+                c.execute(f"ALTER TABLE file_health ADD COLUMN {name} {decl}")
         # A dismissed duplicate group stays dismissed only while its member set
         # is unchanged (members_sig), so a new copy turning up re-opens it.
         # until_scan=1 is "I dealt with it elsewhere": the next library health
@@ -455,6 +470,25 @@ def _init_db_locked():
         if "ci_cvid" not in columns:
             c.execute("ALTER TABLE file_index ADD COLUMN ci_cvid INTEGER")
             app_logger.info("Migrating file_index: adding ci_cvid column")
+
+        # Migration: Add page_count -- how many pages the archive holds, for
+        # the OPDS page-streaming link (pse:count is required on every entry).
+        # NULL = not counted yet. Filled the first time a feed lists the file
+        # (core.issue_lookup.fill_page_counts) and corrected whenever a page
+        # route finds the archive disagrees (note_page_count).
+        if "page_count" not in columns:
+            c.execute("ALTER TABLE file_index ADD COLUMN page_count INTEGER")
+            app_logger.info("Migrating file_index: adding page_count column")
+
+        # Migration: Add ci_summary -- ComicInfo <Summary>, shown on OPDS issue
+        # entries and in the token API. Same contract as ci_provider: NULL =
+        # not yet read, '' = read and there is none. The NULL is what puts an
+        # already-scanned comic into the idle backfill queue
+        # (get_files_needing_metronid_backfill), so existing libraries fill in
+        # without a full rescan being asked for.
+        if "ci_summary" not in columns:
+            c.execute("ALTER TABLE file_index ADD COLUMN ci_summary TEXT")
+            app_logger.info("Migrating file_index: adding ci_summary column")
 
         # Create indexes for file_index table
         c.execute("CREATE INDEX IF NOT EXISTS idx_file_index_name ON file_index(name)")
@@ -1889,9 +1923,18 @@ def _init_db_locked():
                 is_active     INTEGER DEFAULT 1,
                 needs_setup   INTEGER DEFAULT 0,
                 created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_login_at TIMESTAMP
+                last_login_at TIMESTAMP,
+                auth_source   TEXT NOT NULL DEFAULT 'local'
             )
         """)
+        # 'sso' marks an account created by a reverse proxy's identity header
+        # (core/sso.py): its role follows the proxy's groups. Every account
+        # that predates the column is 'local'.
+        c.execute("PRAGMA table_info(users)")
+        if "auth_source" not in [row[1] for row in c.fetchall()]:
+            c.execute(
+                "ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'"
+            )
 
         # Per-user library access grants. Absence of a row = no access for
         # non-owners; owners bypass this table entirely (see core/auth.py).
@@ -4955,7 +4998,7 @@ def update_file_metadata(file_id, metadata_dict, scanned_at, has_comicinfo=None)
                     ci_volume = ?, ci_year = ?, ci_writer = ?, ci_penciller = ?,
                     ci_inker = ?, ci_colorist = ?, ci_letterer = ?, ci_coverartist = ?,
                     ci_publisher = ?, ci_genre = ?, ci_characters = ?,
-                    ci_metronid = ?, ci_provider = ?, ci_cvid = ?,
+                    ci_metronid = ?, ci_provider = ?, ci_cvid = ?, ci_summary = ?,
                     metadata_scanned_at = ?, has_comicinfo = ?
                 WHERE id = ?
             """,
@@ -4982,6 +5025,8 @@ def update_file_metadata(file_id, metadata_dict, scanned_at, has_comicinfo=None)
                     # '' = read, no recognisable provider (see the migration).
                     metadata_dict.get("ci_provider") or "",
                     _as_metron_id(metadata_dict.get("ci_cvid")) or 0,
+                    # '' = read, no <Summary>; keeps the file out of the backfill.
+                    str(metadata_dict.get("ci_summary") or ""),
                     scanned_at,
                     has_comicinfo if has_comicinfo is not None else 0,
                     file_id,
@@ -5351,6 +5396,15 @@ def _cvid_for_index(comicinfo_dict, authoritative=False):
     return 0 if authoritative else None
 
 
+def _summary_for_index(comicinfo_dict, authoritative):
+    """ci_summary for update_file_index_from_comicinfo: the text when the dict
+    names a Summary, '' when the archive was replaced with a dict that has
+    none, else None (unknown, left for the scanner to read from the XML)."""
+    if "Summary" in comicinfo_dict:
+        return str(comicinfo_dict.get("Summary") or "")
+    return "" if authoritative else None
+
+
 def update_file_index_from_comicinfo(file_path, comicinfo_dict, authoritative=False):
     """
     Update file_index name and ci_ columns from a ComicInfo-style metadata dict.
@@ -5444,7 +5498,8 @@ def update_file_index_from_comicinfo(file_path, comicinfo_dict, authoritative=Fa
                     modified_at = COALESCE(?, modified_at),
                     ci_metronid = COALESCE(?, ci_metronid),
                     ci_provider = COALESCE(?, ci_provider),
-                    ci_cvid = COALESCE(?, ci_cvid)
+                    ci_cvid = COALESCE(?, ci_cvid),
+                    ci_summary = COALESCE(?, ci_summary)
                 WHERE path = ?
                 """,
                 (
@@ -5467,6 +5522,9 @@ def update_file_index_from_comicinfo(file_path, comicinfo_dict, authoritative=Fa
                     # Same COALESCE reasoning as ci_metronid: a merge may carry an
                     # existing CV id forward that this dict does not name.
                     _cvid_for_index(comicinfo_dict, authoritative),
+                    # Same again: a dict that does not name a Summary says
+                    # nothing about the one a merge kept in the archive.
+                    _summary_for_index(comicinfo_dict, authoritative),
                     file_path,
                 ),
             )
@@ -5632,7 +5690,7 @@ def get_files_needing_metronid_backfill(limit=1000):
             WHERE type = 'file'
             AND (LOWER(path) LIKE '%.cbz' OR LOWER(path) LIKE '%.zip')
             AND has_comicinfo = 1
-            AND (ci_metronid IS NULL OR ci_cvid IS NULL)
+            AND (ci_metronid IS NULL OR ci_cvid IS NULL OR ci_summary IS NULL)
             ORDER BY modified_at DESC
             LIMIT ?
             """,
@@ -8504,7 +8562,7 @@ def _metadata_browse_page(axis, filters, sort, offset, limit, allowed_prefixes):
                 order = "CAST(ci_year AS INTEGER) DESC, ci_series COLLATE NOCASE, CAST(ci_number AS INTEGER)"
             c.execute(
                 "SELECT name, path, size, ci_title, ci_series, ci_number,"
-                " ci_year, ci_publisher, has_comicinfo"
+                " ci_year, ci_publisher, has_comicinfo, ci_writer, ci_summary"
                 " FROM file_index " + where_sql +
                 " ORDER BY " + order + " LIMIT ? OFFSET ?",
                 params + [limit, offset],
@@ -8521,6 +8579,8 @@ def _metadata_browse_page(axis, filters, sort, offset, limit, allowed_prefixes):
                     "year": r["ci_year"] or "",
                     "publisher": r["ci_publisher"] or "",
                     "has_comicinfo": r["has_comicinfo"],
+                    "writer": r["ci_writer"] or "",
+                    "summary": r["ci_summary"] or "",
                 })
             conn.close()
             out = {"items": items, "total": total, "level": "issue",
@@ -10053,7 +10113,7 @@ def _hash_token(token):
 
 
 def create_user(username, password=None, role="reader", display_name=None,
-                email=None, needs_setup=0):
+                email=None, needs_setup=0, auth_source="local"):
     """Insert a user and return the new user's id (or None on failure).
 
     ``password`` is hashed with werkzeug when provided; pass None to create a
@@ -10070,10 +10130,11 @@ def create_user(username, password=None, role="reader", display_name=None,
         c.execute(
             """
             INSERT INTO users (username, password_hash, role, display_name,
-                               email, needs_setup)
-            VALUES (?, ?, ?, ?, ?, ?)
+                               email, needs_setup, auth_source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (username, pw_hash, role, display_name, email, 1 if needs_setup else 0),
+            (username, pw_hash, role, display_name, email,
+             1 if needs_setup else 0, auth_source or "local"),
         )
         conn.commit()
         return c.lastrowid
@@ -10189,6 +10250,26 @@ def accounts_require_login():
     answer = total > 1 or with_password > 0
     _accounts_require_login_last = answer
     return answer
+
+
+def accounts_have_password():
+    """True when at least one active account could use the login form.
+
+    Asked only by the login page while single sign-on is on, to choose between
+    the form and a "sign in through your proxy" notice. A failed read answers
+    True: the form is the harmless one of the two to show by mistake.
+    """
+    try:
+        with db_conn() as conn:
+            if not conn:
+                return True
+            row = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE is_active = 1 AND "
+                "password_hash IS NOT NULL AND password_hash != ''"
+            ).fetchone()
+        return bool(row and row[0])
+    except Exception:
+        return True
 
 
 def count_owners_who_can_sign_in():
@@ -10576,7 +10657,7 @@ def set_user_folders(user_id, paths):
 
 _USER_PUBLIC_COLUMNS = (
     "id, username, role, display_name, email, is_active, needs_setup, "
-    "created_at, last_login_at"
+    "created_at, last_login_at, auth_source"
 )
 
 
@@ -10611,7 +10692,7 @@ def count_owners():
 
 
 def update_user(user_id, role=None, display_name=None, email=None,
-                is_active=None, username=None):
+                is_active=None, username=None, needs_setup=None):
     """Patch a user's fields. Only non-None args are applied. Returns True if a
     row was updated (False on no-op or a username-uniqueness collision)."""
     fields, values = [], []
@@ -10630,6 +10711,9 @@ def update_user(user_id, role=None, display_name=None, email=None,
     if is_active is not None:
         fields.append("is_active = ?")
         values.append(1 if is_active else 0)
+    if needs_setup is not None:
+        fields.append("needs_setup = ?")
+        values.append(1 if needs_setup else 0)
     if not fields:
         return False
 
@@ -10696,7 +10780,12 @@ def adopt_env_credentials_for_placeholder_owner():
         # log in does not (it leaves /config and user management unreachable).
         from core.auth import is_login_required  # local: core.auth imports us
 
-        if is_login_required() and count_owners_who_can_sign_in() == 0:
+        from core import sso  # local: keeps this module free of it at import
+
+        # With single sign-on the owner signs in through the proxy and needs
+        # no password, so there is nothing to report.
+        if (is_login_required() and not sso.is_enabled()
+                and count_owners_who_can_sign_in() == 0):
             # Say so at startup rather than leaving the operator to guess from
             # a login screen that rejects every password.
             app_logger.error(
@@ -11714,6 +11803,31 @@ def get_reading_list_stack_items(limit=10, user_id=None):
         conn.close()
 
 
+def get_stack_items(limit=10):
+    """On the Stack: the next unread issue of each subscribed series and of
+    each bookmarked reading list, as one list.
+
+    Two sources, one section. Each is already limited and sorted; they are
+    merged here so every surface (the dashboard, the full-page view, the OPDS
+    feed) shows the same stack. A bookmarked list and a subscribed series can
+    point at the same next issue: it is shown once, keeping whichever source
+    sorts higher. For the current user; the caller applies their folder grants.
+    """
+    items = get_on_the_stack_items(limit=limit)
+    items += get_reading_list_stack_items(limit=limit)
+    items.sort(
+        key=lambda x: x.get("last_read_at") or x.get("added_at") or "",
+        reverse=True,
+    )
+    deduped, seen = [], set()
+    for item in items:
+        if item["file_path"] in seen:
+            continue
+        seen.add(item["file_path"])
+        deduped.append(item)
+    return deduped[:limit]
+
+
 def set_series_subscription(series_id, enabled):
     """Set the On the Stack subscription status for a series."""
     try:
@@ -12506,6 +12620,32 @@ def get_reading_lists_page(viewer_id=None, tags=None, sort=READING_LIST_DEFAULT_
     except Exception as e:
         app_logger.error(f"Error getting reading lists page: {e}")
         return empty
+
+
+def get_reading_list_matched_counts(list_ids):
+    """``{list_id: entries that have a file}`` for the given lists, in one
+    query. A list with none is absent."""
+    ids = [int(i) for i in list_ids or []]
+    if not ids:
+        return {}
+    try:
+        with db_conn() as conn:
+            if not conn:
+                return {}
+            rows = conn.execute(
+                f"""
+                SELECT reading_list_id, COUNT(*)
+                FROM reading_list_entries
+                WHERE reading_list_id IN ({_in_placeholders(ids)})
+                  AND COALESCE(manual_override_path, matched_file_path) IS NOT NULL
+                GROUP BY reading_list_id
+                """,
+                ids,
+            ).fetchall()
+        return {row[0]: row[1] for row in rows}
+    except Exception as e:
+        app_logger.error(f"Error counting matched reading list entries: {e}")
+        return {}
 
 
 def get_reading_list_matching_ids(tags=None, query=None):
