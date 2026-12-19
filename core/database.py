@@ -816,6 +816,20 @@ def _init_db_locked():
             )
         """)
 
+        # What the Metron refresh sweep (core/credit_backfill.py) last learned
+        # about an issue: the record's `modified` it looked at, and when. A
+        # record edit that changes nothing ComicInfo carries leaves the file
+        # (and so its Notes stamp) alone, and without this the changed-issues
+        # feed would re-offer it every night. Keyed on the Metron issue id, not
+        # a path: file_index is wiped by a rebuild and a file can move.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS metron_issue_checks (
+                issue_id INTEGER PRIMARY KEY,
+                seen_modified TEXT,
+                checked_at REAL NOT NULL
+            )
+        """)
+
         # Create browse_cache table (cache pre-computed browse results)
         c.execute("""
             CREATE TABLE IF NOT EXISTS browse_cache (
@@ -8378,12 +8392,27 @@ def _metadata_prefix_clause(allowed_prefixes):
     return "(" + " OR ".join(ors) + ")", params
 
 
+# A series entry is (ci_series, ci_publisher, volume). The volume is trimmed
+# and NULL is folded into '', so "no volume" is one group and one filter value.
+_MB_VOLUME = "TRIM(COALESCE(ci_volume, ''))"
+
+
+def _mb_volume_order(volume):
+    """Sort key putting the volumes of one title in order: 1940, 2011, 2016."""
+    volume = str(volume or "")
+    return (int(volume) if volume.isdigit() else 0, volume.lower())
+
+
 def _build_metadata_where(filters, allowed_prefixes=None):
     """
     Build a SQL WHERE clause + params list from a filter dict.
 
     filters keys:
         publisher, series -> list[str] (scalar IN)
+        volume -> str, the ComicInfo <Volume> of one series entry. An absent
+            key means no restriction; a present one, '' included, is an exact
+            match on the trimmed column, so '' lists only the files that have
+            no volume (the untagged entry of a series, not every volume)
         year_from, year_to -> int/str (inclusive range on ci_year)
         search -> str (case-insensitive LIKE on name/ci_series/ci_title)
 
@@ -8416,6 +8445,10 @@ def _build_metadata_where(filters, allowed_prefixes=None):
         placeholders = ",".join("?" * len(cleaned))
         clauses.append(column + " IN (" + placeholders + ")")
         params.extend(cleaned)
+
+    if filters and filters.get("volume") is not None:
+        clauses.append(_MB_VOLUME + " = ?")
+        params.append(str(filters["volume"]).strip())
 
     if filters:
         yf = filters.get("year_from")
@@ -8495,7 +8528,12 @@ def metadata_browse(axis, filters, sort="alpha", offset=0, limit=50,
     nothing); it is part of the cache key so scoped users don't share aggregates.
 
     axis='publisher' -> grouped by ci_publisher (publisher tiles)
-    axis='series'    -> grouped by ci_series (series cards)
+    axis='series'    -> grouped by ci_series, ci_publisher and the ComicInfo
+                        volume (series cards): "Batman" 1940, 2011 and 2016
+                        are three entries, and the files of a series with no
+                        volume are one more, with volume ''. Each item carries
+                        `volume`; pass it back as filters['volume'] with
+                        `series` to list that entry's issues alone
     axis='year'      -> grouped by decade, or by year when year_from/year_to
                         already span a single decade; a `series` filter
                         forces issue rows.
@@ -8562,6 +8600,7 @@ def _metadata_browse_page(axis, filters, sort, offset, limit, allowed_prefixes):
                 order = "CAST(ci_year AS INTEGER) DESC, ci_series COLLATE NOCASE, CAST(ci_number AS INTEGER)"
             c.execute(
                 "SELECT name, path, size, ci_title, ci_series, ci_number,"
+                " " + _MB_VOLUME + " AS volume,"
                 " ci_year, ci_publisher, has_comicinfo, ci_writer, ci_summary"
                 " FROM file_index " + where_sql +
                 " ORDER BY " + order + " LIMIT ? OFFSET ?",
@@ -8576,6 +8615,7 @@ def _metadata_browse_page(axis, filters, sort, offset, limit, allowed_prefixes):
                     "title": r["ci_title"] or "",
                     "series": r["ci_series"] or "",
                     "number": r["ci_number"] or "",
+                    "volume": r["volume"] or "",
                     "year": r["ci_year"] or "",
                     "publisher": r["ci_publisher"] or "",
                     "has_comicinfo": r["has_comicinfo"],
@@ -8636,21 +8676,26 @@ def _metadata_browse_page(axis, filters, sort, offset, limit, allowed_prefixes):
             where_sql, params = where_sql + l_sql, params + l_params
             c.execute(
                 "SELECT ci_series AS v, ci_publisher AS publisher,"
+                " " + _MB_VOLUME + " AS volume,"
                 " COUNT(*) AS n, MIN(CAST(ci_year AS INTEGER)) AS year,"
                 " MIN(path) AS cover_path"
                 " FROM file_index " + where_sql +
                 " AND ci_series IS NOT NULL AND TRIM(ci_series) != ''"
-                " GROUP BY ci_series, ci_publisher",
+                " GROUP BY ci_series, ci_publisher, " + _MB_VOLUME,
                 params,
             )
             rows = c.fetchall()
             total = len(rows)
+            def by_name(r):
+                return ((r["v"] or "").lower(), _mb_volume_order(r["volume"]),
+                        r["year"] or 0)
+
             order_key = {
-                "alpha": lambda r: ((r["v"] or "").lower(), r["year"] or 0),
+                "alpha": by_name,
                 "count": lambda r: -r["n"],
                 "year":  lambda r: -(r["year"] or 0),
                 "recent": lambda r: -(r["year"] or 0),
-            }.get(sort, lambda r: ((r["v"] or "").lower(), r["year"] or 0))
+            }.get(sort, by_name)
             rows = sorted(rows, key=order_key)
             sliced = rows[offset: offset + limit]
             items = [
@@ -8658,6 +8703,7 @@ def _metadata_browse_page(axis, filters, sort, offset, limit, allowed_prefixes):
                     "value": r["v"],
                     "name": r["v"],
                     "publisher": r["publisher"] or "",
+                    "volume": r["volume"] or "",
                     "count": r["n"],
                     "year": r["year"] or "",
                     "cover_path": r["cover_path"],
@@ -13117,6 +13163,67 @@ def mark_reading_list_entries_queued(entry_ids):
     except Exception as e:
         app_logger.error(f"Failed to stamp last_queued_at: {e}")
         return 0
+
+
+def record_metron_issue_check(issue_id, seen_modified):
+    """Remember that the refresh sweep looked at this Metron record.
+
+    ``seen_modified`` is the record's ``modified`` as it was looked at; None (a
+    304, which carries none) keeps the stored one and only moves the time.
+
+    Never raises: a check we fail to record costs one repeated request.
+    """
+    parsed = _as_metron_id(issue_id)
+    if parsed is None:
+        return False
+    try:
+        with db_conn() as conn:
+            if not conn:
+                return False
+            conn.execute(
+                "INSERT INTO metron_issue_checks (issue_id, seen_modified, checked_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(issue_id) DO UPDATE SET "
+                "seen_modified = COALESCE(excluded.seen_modified, seen_modified), "
+                "checked_at = excluded.checked_at",
+                (parsed, None if seen_modified is None else str(seen_modified), time.time()),
+            )
+            conn.commit()
+            return True
+    except Exception as e:
+        app_logger.error(f"Failed to record Metron issue check: {e}")
+        return False
+
+
+def get_metron_issue_checks(issue_ids):
+    """``{issue_id: (seen_modified, checked_at)}`` for the ids given.
+
+    Returns ``{}`` on failure: a check we cannot read must never hold a file
+    back, because the cost of that is a record nobody looks at again.
+    """
+    wanted = [i for i in (_as_metron_id(raw) for raw in issue_ids or []) if i is not None]
+    if not wanted:
+        return {}
+    found = {}
+    try:
+        with db_conn() as conn:
+            if not conn:
+                return {}
+            chunk = 500
+            for start in range(0, len(wanted), chunk):
+                batch = wanted[start:start + chunk]
+                placeholders = ",".join("?" * len(batch))
+                rows = conn.execute(
+                    "SELECT issue_id, seen_modified, checked_at FROM metron_issue_checks "
+                    f"WHERE issue_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    found[int(row[0])] = (row[1] or "", float(row[2] or 0))
+        return found
+    except Exception as e:
+        app_logger.error(f"Failed to read Metron issue checks: {e}")
+        return {}
 
 
 def mark_wanted_issue_queued(series_id, issue_number):
