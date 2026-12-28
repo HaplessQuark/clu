@@ -4,6 +4,7 @@ import subprocess
 import zipfile
 import shutil
 import time
+import uuid
 from core.app_logging import app_logger
 from core.thumbnail_cache import regenerate_thumbnail
 from core.settings import get_int
@@ -15,16 +16,29 @@ def _flatten_single_wrapper_dir(extraction_dir):
     If extraction produced a single top-level directory containing all files,
     move its contents up to extraction_dir so the CBZ archive has no wrapper folder.
     This preserves ComicInfo.xml at the archive root where comic readers expect it.
+
+    Repeats while a single directory is all that is left, so ``A/B/page.jpg``
+    ends flat as well.
+
+    The wrapper is renamed out of the way before its children move up. A child
+    named like the wrapper (``X/X/page.jpg``) would otherwise be moved onto the
+    wrapper itself, and ``shutil.move`` answers an existing directory by moving
+    *into* it, which is the source: "Destination path ... already exists", and
+    the conversion failed every time (#913).
     """
-    entries = os.listdir(extraction_dir)
-    if len(entries) == 1:
+    while True:
+        entries = os.listdir(extraction_dir)
+        if len(entries) != 1:
+            return
         single_entry = os.path.join(extraction_dir, entries[0])
-        if os.path.isdir(single_entry):
-            for item in os.listdir(single_entry):
-                src = os.path.join(single_entry, item)
-                dst = os.path.join(extraction_dir, item)
-                shutil.move(src, dst)
-            os.rmdir(single_entry)
+        if os.path.islink(single_entry) or not os.path.isdir(single_entry):
+            return
+        staged = os.path.join(extraction_dir, f".clu_flatten_{uuid.uuid4().hex}")
+        os.rename(single_entry, staged)
+        for item in os.listdir(staged):
+            shutil.move(os.path.join(staged, item),
+                        os.path.join(extraction_dir, item))
+        os.rmdir(staged)
 
 
 
@@ -472,7 +486,7 @@ def handle_cbz_file(file_path):
 
 def convert_to_cbz(file_path):
     """
-    Convert a single RAR or CBR file to a ZIP file.
+    Convert a single RAR, CBR or CB7 file to a ZIP file.
 
     :param file_path: Path to the RAR or CBR file.
     :return: bool: True when the file was converted (or rebuilt, for a ``.cbz``)
@@ -494,9 +508,10 @@ def convert_to_cbz(file_path):
         app_logger.error(f"File does not exist: {file_path}")
         return False
 
-    # Check if it's a .rar or .cbr file
-    if file_path.lower().endswith(('.rar', '.cbr')):
-        app_logger.info("Converting RAR/CBR to CBZ format")
+    # A .cb7 (7-Zip) goes the same way as a RAR: the extraction ladder is
+    # unrar, then 7z, then unar, and the tools read content, not names (#915).
+    if file_path.lower().endswith(('.rar', '.cbr', '.cb7')):
+        app_logger.info("Converting RAR/CBR/CB7 to CBZ format")
 
         base_name = os.path.splitext(file_path)[0]  # Removes the extension
         parent_dir = os.path.dirname(file_path)
@@ -577,7 +592,7 @@ def convert_to_cbz(file_path):
         return handle_cbz_file(file_path)
 
     else:
-        app_logger.info("File is not a recognized .rar, .cbr, or .cbz file.")
+        app_logger.info("File is not a recognized .rar, .cbr, .cb7, or .cbz file.")
         return False
 
 

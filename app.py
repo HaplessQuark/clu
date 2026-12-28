@@ -106,7 +106,11 @@ from core.user_time import (
     user_offset_label,
     utc_now_iso,
 )
-from core.download_utils import issue_number_to_int, monitor_enabled
+from core.download_utils import (
+    issue_number_to_int,
+    issue_release_date,
+    monitor_enabled,
+)
 from core.thumbnail_cache import (
     thumbnail_cache_path,
     is_thumbnail_stale,
@@ -1327,6 +1331,7 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
         from models.getcomics import (
             search_getcomics,
             search_getcomics_for_issue,
+            search_failure_detail,
             get_result_parts,
             select_parts_for_issue,
             is_pack_download,
@@ -1513,7 +1518,10 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
             for issue in issues:
                 issue_num = str(issue.get("number", ""))
                 status = issue_status.get(issue_num, {})
-                store_date = issue.get("store_date")
+                # Store date, else cover date (#910). Gating on the store
+                # date alone skipped most of the back catalogue as
+                # "unreleased": the providers have none for older books.
+                release_date = issue_release_date(issue)
 
                 # Skip if already found in collection
                 if status.get("found"):
@@ -1525,8 +1533,15 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
                     run.count(download_runs.COUNT_MANUAL)
                     continue
 
-                # Only process issues with store_date <= today (already released)
-                if not store_date or store_date > today:
+                # No date at all is an unscheduled solicitation as often as
+                # an old book, so it is not searched, but it is counted apart
+                # from the unreleased ones.
+                if not release_date:
+                    run.count(download_runs.COUNT_NO_DATE)
+                    continue
+
+                # Only process issues already released
+                if release_date > today:
                     run.count(download_runs.COUNT_UNRELEASED)
                     continue
 
@@ -1549,8 +1564,8 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
                     "series_id": series_id,
                     "series_name": series_name,
                     "issue_num": issue_num,
-                    # Get year from store_date or series (used in query and scoring)
-                    "issue_year": int(store_date[:4]) if store_date else series_year,
+                    # Year the issue came out (used in query and scoring)
+                    "issue_year": int(release_date[:4]),
                     "series_year": series_year,
                     "series_volume": series_volume,
                     "publisher_name": publisher_name,
@@ -1743,7 +1758,11 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
                     search_variants=search_variants,
                     series_aliases=series_aliases,
                     collected_series=collected_series,
-                ) or []
+                )
+                # A search that could not be completed (HTTP 429, a 5xx) is
+                # not a miss. Read it before `or []` drops the answer's flags.
+                search_failure = search_failure_detail(results)
+                results = results or []
 
                 if not results:
                     if dry_run:
@@ -1764,13 +1783,18 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
                             "best_accept": None,
                             "best_fallback": None,
                             "all_results": [],
-                            "status": "no_results",
+                            "status": "search_failed" if search_failure else "no_results",
+                            "search_failure": search_failure,
                         })
                     # Not `continue`: an empty search is exactly when the
                     # fallback sources below are needed. With no results the
                     # scoring finds nothing and `elif results` keeps this miss
                     # from being relabelled as "none accepted".
-                    gc_miss = (download_runs.OUTCOME_NO_RESULTS, None)
+                    gc_miss = (
+                        (download_runs.OUTCOME_SEARCH_FAILED, search_failure)
+                        if search_failure
+                        else (download_runs.OUTCOME_NO_RESULTS, None)
+                    )
 
                 # Score results and find best match.
                 # Two-tier: ACCEPT (direct match) beats FALLBACK (range pack).
@@ -2120,9 +2144,18 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
                     app_logger.debug(
                         f"No good match found for {series_name} #{issue_num} {search_context}"
                     )
+                    # Some queries never ran, so the one that would have
+                    # returned the issue may be among them: not a real miss.
                     gc_miss = (
-                        download_runs.OUTCOME_NO_MATCH,
-                        f"{len(results)} result(s), none accepted",
+                        (
+                            download_runs.OUTCOME_SEARCH_FAILED,
+                            f"{len(results)} result(s), none accepted; {search_failure}",
+                        )
+                        if search_failure
+                        else (
+                            download_runs.OUTCOME_NO_MATCH,
+                            f"{len(results)} result(s), none accepted",
+                        )
                     )
                     if dry_run:
                         best_score_val = scored_results[0]["score"] if scored_results else 0
@@ -2143,7 +2176,8 @@ def scheduled_getcomics_download(dry_run=False, only_series_id=None, op_id=None,
                             "best_accept": None,
                             "best_fallback": None,
                             "all_results": scored_results,
-                            "status": "no_match",
+                            "status": "search_failed" if search_failure else "no_match",
+                            "search_failure": search_failure,
                         })
 
                 # Fallback sources: GetComics queued nothing for this issue,
@@ -5050,6 +5084,7 @@ def auto_fetch_metron_metadata(destination_path):
         from core.comicinfo import (
             read_comicinfo_from_zip, has_trusted_notes, is_zip_container,
         )
+        from core import auto_tag_guard
         from cbz_ops.rename import rename_comic_from_metadata
 
         # Check 1: Are Metron credentials configured?
@@ -5136,6 +5171,9 @@ def auto_fetch_metron_metadata(destination_path):
             existing = read_comicinfo_from_zip(file_path)
             if has_trusted_notes(existing.get("Notes") if existing else None):
                 app_logger.debug(f"Skipping {file_path} - already has metadata")
+                # Skipped, but not silently when its tags and its name
+                # disagree about the issue (#919).
+                auto_tag_guard.log_stale_tag(app_logger, file_path, existing)
                 continue
 
             # Extract issue number from filename
@@ -5169,6 +5207,16 @@ def auto_fetch_metron_metadata(destination_path):
 
             # Map to ComicInfo format
             metadata = map_to_comicinfo(issue_data)
+
+            # The series came from the folder and the number from the
+            # filename. A file that names another series, or holds far more
+            # pages than this issue, is left untagged (#919).
+            refused = auto_tag_guard.refusal(file_path, metadata)
+            if refused:
+                app_logger.warning(
+                    f"Not tagging {file_path} as #{issue_number}: {refused}"
+                )
+                continue
 
             # Generate and add ComicInfo.xml
             xml_content = generate_comicinfo_xml(metadata)
@@ -5249,6 +5297,7 @@ def auto_fetch_comicvine_sqlite_metadata(destination_path):
         from core.comicinfo import (
             read_comicinfo_from_zip, has_trusted_notes, is_zip_container,
         )
+        from core import auto_tag_guard
         from cbz_ops.rename import rename_comic_from_metadata
 
         # Check 1: Is the local ComicVine SQLite database configured and present?
@@ -5319,6 +5368,9 @@ def auto_fetch_comicvine_sqlite_metadata(destination_path):
             existing = read_comicinfo_from_zip(file_path)
             if has_trusted_notes(existing.get("Notes") if existing else None):
                 app_logger.debug(f"Skipping {file_path} - already has metadata")
+                # Skipped, but not silently when its tags and its name
+                # disagree about the issue (#919).
+                auto_tag_guard.log_stale_tag(app_logger, file_path, existing)
                 continue
 
             # Extract issue number from filename
@@ -5340,6 +5392,15 @@ def auto_fetch_comicvine_sqlite_metadata(destination_path):
             if not metadata:
                 app_logger.warning(
                     f"No local ComicVine metadata for {file_path}, issue #{issue_number}"
+                )
+                continue
+
+            # The series came from the folder and the number from the
+            # filename. A file that names another series is left untagged (#919).
+            refused = auto_tag_guard.refusal(file_path, metadata)
+            if refused:
+                app_logger.warning(
+                    f"Not tagging {file_path} as #{issue_number}: {refused}"
                 )
                 continue
 
@@ -6455,7 +6516,9 @@ def save_recommendations_config():
         )
         set_user_preference(
             "rec_model",
-            data.get("recModel", "gemini-2.0-flash"),
+            recommendations.resolve_model(
+                data.get("recModel", recommendations.DEFAULT_MODEL)
+            ),
             category="personalization",
         )
         set_user_preference(
@@ -6581,7 +6644,10 @@ def config_page():
         rec_enabled=get_user_preference("rec_enabled", default=True),
         rec_provider=get_user_preference("rec_provider", default="gemini"),
         rec_api_key=get_user_preference("rec_api_key", default=""),
-        rec_model=get_user_preference("rec_model", default="gemini-2.0-flash"),
+        rec_model=recommendations.resolve_model(
+            get_user_preference("rec_model", default=recommendations.DEFAULT_MODEL)
+        ),
+        rec_retired_models=sorted(recommendations.RETIRED_MODELS),
         rec_base_url=get_user_preference("rec_base_url", default=""),
         # The SITE DEFAULT, not this owner's personal layout — read the global
         # preference directly rather than via get_dashboard_order(), which now
@@ -7477,8 +7543,9 @@ def api_recommendations():
             "rec_provider", default="gemini"
         )
         api_key = data.get("api_key") or get_user_preference("rec_api_key", default="")
-        model = data.get("model") or get_user_preference(
-            "rec_model", default="gemini-2.0-flash"
+        model = recommendations.resolve_model(
+            data.get("model")
+            or get_user_preference("rec_model", default=recommendations.DEFAULT_MODEL)
         )
         # Never read from the request body: this route is not owner-only, and
         # a caller-supplied URL would let anyone aim the server at any host.
